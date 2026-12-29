@@ -13,6 +13,8 @@ This script automates the boring parts of re-login:
 - Polls `bezant-server`'s `/health` endpoint every 5 min via systemd timer
 - When `authenticated=false`, drives a headless Playwright browser at
   `https://localhost:5000` to fill username + password
+- First tries to recover with no push: reauthenticate, then `ssodh/init`, then,
+  if the login itself is still alive, a brokerage reset (`/logout`, `ssodh/init`)
 - Triggers an IB Key push to your phone — you tap "Approve"
 - Polls `/health` for up to 2 min until it flips to `authenticated=true`
 - **One push per session-expiry event.** If the push isn't tapped within
@@ -25,6 +27,10 @@ gym, meeting) running multiple attempts inside the 5-min timer window
 just spams the phone with IB Key pushes you can't respond to. One push
 preserves the natural escape valve while you're around, and goes silent
 when you're not.
+
+`--force` refreshes a session that still works. It succeeds only once IBKR
+reports a new login time (`AUTH_TIME` from `/v1/api/sso/validate`). If the tap is
+missed, the old session keeps running and nothing is parked.
 
 It does **not** automate the IB Key approval — by design. That stays a
 human-in-the-loop step so the Pi can't be silently logged in if the

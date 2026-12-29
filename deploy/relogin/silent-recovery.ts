@@ -30,6 +30,14 @@
 
 export const REAUTHENTICATE_PATH = '/v1/api/iserver/reauthenticate';
 export const SSODH_INIT_PATH = '/v1/api/iserver/auth/ssodh/init';
+/**
+ * Resets a STUCK brokerage session. ssodh/init answers 200 but the session
+ * falls straight back, for hours (2026-12-25: 339 min, 2026-12-27: 138 min),
+ * with the login alive throughout. The gateway clears it with this same call,
+ * but only when its 30s tickle happens to catch connected && !authenticated.
+ * The login survives it. Only ever sent when the login is known to be alive.
+ */
+export const LOGOUT_PATH = '/v1/api/logout';
 
 /** The subset of bezant-server's /health we make decisions on. */
 export interface SessionHealth {
@@ -46,6 +54,8 @@ export interface SilentRecoveryDeps {
    * follows is.
    */
   post: (path: string) => Promise<void>;
+  /** Is the SSO login alive? False when dead or unknown. */
+  loginAlive: () => Promise<boolean>;
   sleep: (ms: number) => Promise<void>;
   log: (msg: string) => void;
   /** Time allowed for each rung to take effect. */
@@ -89,8 +99,8 @@ async function waitForHealthy(
 /**
  * Walk the ladder. Returns true if the session came back with no push.
  *
- * False means the SSO session really is gone and only a credential login
- * can recover it — the caller should escalate.
+ * False means the caller should escalate to a credential login: the SSO session
+ * is gone, or it is alive and even a reset did not bring the brokerage back.
  */
 export async function trySilentRecovery(deps: SilentRecoveryDeps): Promise<boolean> {
   const budgetMs = deps.budgetMs ?? DEFAULT_BUDGET_MS;
@@ -117,6 +127,23 @@ export async function trySilentRecovery(deps: SilentRecoveryDeps): Promise<boole
       deps.log(`Silent recovery succeeded via ${rung.label} — no push needed`);
       return true;
     }
+  }
+
+  if (await deps.loginAlive()) {
+    deps.log('The login is still alive — resetting the stuck brokerage session (logout, then ssodh/init)');
+    for (const path of [LOGOUT_PATH, SSODH_INIT_PATH]) {
+      try {
+        await deps.post(path);
+      } catch {
+        // As above: the poll is the verdict.
+      }
+    }
+    if (await waitForHealthy(deps, budgetMs, pollIntervalMs)) {
+      deps.log('Silent recovery succeeded via a brokerage reset — no push needed');
+      return true;
+    }
+    deps.log('Silent recovery failed with the login still alive — falling back to credential login');
+    return false;
   }
 
   deps.log('Silent recovery failed — SSO session is gone, falling back to credential login');

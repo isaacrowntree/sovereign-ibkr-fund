@@ -14,6 +14,8 @@
  *    /iserver/reauthenticate (then ssodh/init) with NO push. This is the
  *    common case — CPGateway keeps two sessions and only the iserver half
  *    drops, several times a day. See "silent recovery" below.
+ *    If the login is alive but the brokerage session is stuck, it is reset
+ *    (/logout, then ssodh/init), also with no push.
  *  - Wedged gateway (login stuck on /sso/Login, no 2FA push sent): auto
  *    `docker restart bezant` to clear it, then retry the login once. Sends no
  *    extra push. This is the exact manual fix for a ~2-week silent outage.
@@ -60,6 +62,7 @@ import { markPagedOutage } from '../lib/paged-outage.js';
 import { acquire, describeHolder } from '../lib/session-lock.js';
 import { isQuietHours } from '../lib/quiet-hours.js';
 import {
+  isHealthy,
   trySilentRecovery,
   SSODH_INIT_PATH,
   type SilentRecoveryDeps,
@@ -208,6 +211,16 @@ async function probeHealth(): Promise<HealthResponse | null> {
   }
 }
 
+/** When the live login was approved, per IBKR (AUTH_TIME). Null when there is none, or it can't be read. */
+async function loginTime(): Promise<number | null> {
+  try {
+    const res = await fetch(`${gatewayBase()}/v1/api/sso/validate`, { signal: AbortSignal.timeout(10_000) });
+    return res.ok ? (((await res.json()) as { AUTH_TIME?: number }).AUTH_TIME ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
 function gatewayBase(): string {
   return HEALTH_URL.replace(/\/health$/, '');
 }
@@ -255,6 +268,7 @@ function silentRecoveryDeps(): SilentRecoveryDeps {
   return {
     probeHealth,
     post: postRecovery,
+    loginAlive: async () => (await loginTime()) !== null,
     sleep,
     log,
     budgetMs: SILENT_RECOVERY_BUDGET_MS,
@@ -264,7 +278,13 @@ function silentRecoveryDeps(): SilentRecoveryDeps {
 
 // ---------- login flow ----------
 
-async function login(browser: Browser): Promise<LoginOutcome> {
+/**
+ * `replacing` is the AUTH_TIME of a WORKING session being refreshed (--force).
+ * /health is already authenticated then, so it proves nothing: until 2026-12-30
+ * a forced run declared success on its first poll and closed the browser before
+ * the tap could land. Only a new AUTH_TIME counts. Null for an ordinary login.
+ */
+async function login(browser: Browser, replacing: number | null): Promise<LoginOutcome> {
   let reached2FA = false; // did we reach the 2FA device prompt? (i.e. a push was sent)
   const ctx = await browser.newContext({
     ignoreHTTPSErrors: true,
@@ -359,7 +379,8 @@ async function login(browser: Browser): Promise<LoginOutcome> {
       // authenticated which exits this loop on the next probe.
       await nudgeSsoBridge();
       const h = await probeHealth();
-      if (h?.authenticated) {
+      const at = h?.authenticated && replacing !== null ? await loginTime() : null;
+      if (h?.authenticated && (replacing === null || (at !== null && at !== replacing))) {
         log('IB Key approved — /health.authenticated=true');
         await page.screenshot({ path: `${debugDir}/04-success.png` });
         return 'authenticated';
@@ -631,15 +652,18 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  // Set only when a working session is being replaced; see login().
+  let replacing: number | null = null;
   if (plan.action === 'credential-only') {
     log('--force given — going straight to a credential login; only a new SSO session will do');
     if (health.authenticated && health.connected) {
-      // Replacing a session that currently works: IBKR ends the old one the
-      // moment this login starts, so an untapped push leaves the fund logged
-      // OUT when it was logged in. ibkr-fund-preflight only asks for this once
-      // the session is old enough to be likely to die unattended anyway, and
-      // only while the US market is shut.
-      log('WARNING: the current session ends now; an untapped push leaves the fund logged out');
+      replacing = await loginTime();
+      if (replacing === null) {
+        // Without it a tap cannot be told from the session already there.
+        log('cannot read the current login time from IBKR — not replacing a working session');
+        process.exit(1);
+      }
+      log(`replacing a working session approved at ${new Date(replacing).toISOString()}`);
     }
   } else {
     log(`Session unhealthy (authenticated=${health.authenticated} connected=${health.connected})`);
@@ -696,7 +720,7 @@ async function main(): Promise<void> {
   const browser = await chromium.launch({ headless: true });
   let outcome: LoginOutcome = 'error';
   try {
-    outcome = await login(browser);
+    outcome = await login(browser, replacing);
 
     // Wedged gateway (no push was sent): restart bezant to clear the wedge and
     // retry the login once on a fresh gateway. This auto-performs the exact
@@ -707,13 +731,15 @@ async function main(): Promise<void> {
     // 23:00-07:00 — the retry after it is a push nobody is awake to tap. The
     // run is recorded as a failure and parks; preflight or the operator picks
     // it up in waking hours.
-    if (outcome === 'wedged' && isQuietHours(new Date())) {
+    if (outcome === 'wedged' && replacing !== null) {
+      log('No 2FA prompt appeared, but the current session still works — not restarting bezant under it.');
+    } else if (outcome === 'wedged' && isQuietHours(new Date())) {
       log('Wedged gateway detected (no 2FA push sent), but it is quiet hours — no restart until 07:00 (D5).');
     } else if (outcome === 'wedged') {
       log('Wedged gateway detected (no 2FA push sent) — restarting bezant and retrying once.');
       if (await restartBezant()) {
         const h = await probeHealth();
-        outcome = h?.authenticated ? 'authenticated' : await login(browser);
+        outcome = h?.authenticated ? 'authenticated' : await login(browser, null);
       }
     }
   } finally {
@@ -723,6 +749,17 @@ async function main(): Promise<void> {
   const success = outcome === 'authenticated';
   if (success) {
     await finalizeSuccess();
+  } else if (replacing !== null && isHealthy(await probeHealth())) {
+    // The refresh was missed but the old session is still up (an untapped login
+    // does not end it: 2026-12-12, 2026-12-20). Nothing is logged out, so don't
+    // page or park: when it does expire, the timer gets its one push.
+    log(`Refresh not completed (${outcome}) — the existing session still works; leaving it in place, not parking`);
+    feed({
+      source: 'relogin',
+      severity: 'warn',
+      title: 'IBKR refresh was not approved — still logged in on the old session',
+      detail: 'It expires 24h after its own login; another IB Key push follows then.',
+    });
   } else {
     await finalizeFailure(outcome, 'login did not reach an authenticated session');
   }

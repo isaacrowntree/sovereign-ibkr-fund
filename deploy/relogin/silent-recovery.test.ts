@@ -4,6 +4,7 @@ import {
   isHealthy,
   REAUTHENTICATE_PATH,
   SSODH_INIT_PATH,
+  LOGOUT_PATH,
   DEFAULT_BUDGET_MS,
   DEFAULT_POLL_INTERVAL_MS,
   type SessionHealth,
@@ -23,6 +24,7 @@ function rig(opts: {
   healthAfter?: Record<string, SessionHealth>;
   initialHealth?: SessionHealth | null;
   postThrows?: boolean;
+  loginAlive?: boolean;
 } = {}) {
   const posts: string[] = [];
   const logs: string[] = [];
@@ -41,6 +43,7 @@ function rig(opts: {
       const next = opts.healthAfter?.[path];
       if (next) current = next;
     },
+    loginAlive: async () => opts.loginAlive ?? false,
     sleep: async (ms) => {
       sleeps++;
       expect(ms).toBe(DEFAULT_POLL_INTERVAL_MS);
@@ -120,6 +123,29 @@ describe('trySilentRecovery', () => {
 
     await expect(trySilentRecovery(deps)).resolves.toBe(false);
     expect(posts).toEqual([REAUTHENTICATE_PATH, SSODH_INIT_PATH]);
+  });
+
+  it('resets a stuck brokerage session when the login is alive', async () => {
+    let reset = false;
+    const { deps, posts } = rig({ loginAlive: true });
+    let up = false;
+    const stuck: SilentRecoveryDeps = {
+      ...deps,
+      probeHealth: async () => (up ? UP : DOWN),
+      post: async (path) => {
+        posts.push(path);
+        if (path === LOGOUT_PATH) reset = true;
+        if (path === SSODH_INIT_PATH && reset) up = true;
+      },
+    };
+    await expect(trySilentRecovery(stuck)).resolves.toBe(true);
+    expect(posts).toEqual([REAUTHENTICATE_PATH, SSODH_INIT_PATH, LOGOUT_PATH, SSODH_INIT_PATH]);
+  });
+
+  it('escalates when even the reset fails, without claiming the login is gone', async () => {
+    const { deps, logs } = rig({ loginAlive: true });
+    await expect(trySilentRecovery(deps)).resolves.toBe(false);
+    expect(logs.at(-1)).toContain('login still alive');
   });
 
   it('honours injected budgets', async () => {
